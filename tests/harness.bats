@@ -169,3 +169,161 @@ EOF
 
   [ "$first_arg" = "pull_request" ]
 }
+
+# ── backends/sonarqube/backend.sh — worktree SCM detection + credential read ──
+# Two real defects found during a live scan: (1) the scanner's SCM provider
+# can't follow a worktree's `.git` FILE and either errors or mis-attributes
+# blame, so a worktree checkout must set sonar.scm.disabled=true; (2) the
+# admin credential was hardcoded/prompted rather than read from the cluster
+# secret (namespace "ci", Secret "sonarqube-admin-credentials").
+
+BACKEND="$BATS_TEST_DIRNAME/../backends/sonarqube/backend.sh"
+
+@test "_sonar_is_worktree: true for a real git worktree, false for its main checkout" {
+  base="$(mktemp -d)"
+  git -C "$base" init -q main
+  git -C "$base/main" config user.email t@t.local
+  git -C "$base/main" config user.name t
+  git -C "$base/main" commit -q --allow-empty -m init
+  git -C "$base/main" worktree add -q "$base/wt" -b wt-branch >/dev/null
+
+  source "$BACKEND"
+
+  run _sonar_is_worktree "$base/main"
+  [ "$status" -ne 0 ]
+
+  run _sonar_is_worktree "$base/wt"
+  [ "$status" -eq 0 ]
+
+  # not a git repo at all → detection failure defaults to "not a worktree"
+  run _sonar_is_worktree "$base/nonexistent"
+  [ "$status" -ne 0 ]
+
+  rm -rf "$base"
+}
+
+@test "sonar_local_run: sets sonar.scm.disabled only when scanning a worktree" {
+  base="$(mktemp -d)"
+  git -C "$base" init -q main
+  git -C "$base/main" config user.email t@t.local
+  git -C "$base/main" config user.name t
+  git -C "$base/main" commit -q --allow-empty -m init
+  git -C "$base/main" worktree add -q "$base/wt" -b wt-branch >/dev/null
+
+  bindir="$(mktemp -d)"
+  argv_log="$bindir/argv.log"
+  cat > "$bindir/podman" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$argv_log"
+EOF
+  chmod +x "$bindir/podman"
+
+  source "$BACKEND"
+  PATH="$bindir:$PATH" sonar_local_run "$base/main" tok
+  PATH="$bindir:$PATH" sonar_local_run "$base/wt" tok
+
+  mapfile -t calls < "$argv_log"
+  rm -rf "$base" "$bindir"
+
+  [[ "${calls[0]}" != *"sonar.scm.disabled"* ]]      # normal checkout: SCM stays on
+  [[ "${calls[1]}" == *"sonar.scm.disabled=true"* ]] # worktree: SCM disabled
+}
+
+@test "_sonar_admin_password: explicit SONARQUBE_LOCAL_PASSWORD overrides the cluster" {
+  bindir="$(mktemp -d)"
+  cat > "$bindir/kubectl" <<'EOF'
+#!/usr/bin/env bash
+echo "kubectl must not be invoked when the override is set" >&2
+exit 9
+EOF
+  chmod +x "$bindir/kubectl"
+
+  run env PATH="$bindir:$PATH" SONARQUBE_LOCAL_PASSWORD='override-pw' \
+    bash -c "source '$BACKEND'; _sonar_admin_password"
+  rm -rf "$bindir"
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "override-pw" ]
+}
+
+@test "_sonar_admin_password: no override + no kubectl -> actionable error naming namespace+secret" {
+  bindir="$(mktemp -d)"
+  ln -s "$(command -v bash)" "$bindir/bash"
+
+  run env PATH="$bindir" bash -c "source '$BACKEND'; _sonar_admin_password"
+  rm -rf "$bindir"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"ci"* ]]
+  [[ "$output" == *"sonarqube-admin-credentials"* ]]
+  [[ "$output" == *"SONARQUBE_LOCAL_PASSWORD"* ]]
+}
+
+@test "_sonar_admin_password: cluster unreachable/secret absent -> names namespace+secret, surfaces kubectl's own reason" {
+  bindir="$(mktemp -d)"
+  cat > "$bindir/kubectl" <<'EOF'
+#!/usr/bin/env bash
+echo 'Error from server (NotFound): secrets "sonarqube-admin-credentials" not found' >&2
+exit 1
+EOF
+  chmod +x "$bindir/kubectl"
+
+  # Prepend (not replace) PATH: this stub must shadow any real kubectl, but
+  # the diagnostic-capture path below still needs the real `tr`.
+  run env PATH="$bindir:$PATH" bash -c "source '$BACKEND'; _sonar_admin_password"
+  rm -rf "$bindir"
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"ci"* ]]
+  [[ "$output" == *"sonarqube-admin-credentials"* ]]
+  [[ "$output" == *"NotFound"* ]]
+}
+
+@test "_sonar_admin_password: default source reads + base64-decodes the cluster secret" {
+  bindir="$(mktemp -d)"
+  want='cluster-sourced-pw'
+  b64="$(printf '%s' "$want" | base64)"
+  cat > "$bindir/kubectl" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == -n && "\$2" == ci && "\$3" == get && "\$4" == secret \
+      && "\$5" == sonarqube-admin-credentials ]]; then
+  printf '%s' '$b64'
+  exit 0
+fi
+echo "unexpected kubectl invocation: \$*" >&2
+exit 1
+EOF
+  chmod +x "$bindir/kubectl"
+
+  # Prepend (not replace) PATH: this stub must shadow any real kubectl, but
+  # the decode step still needs the real `base64`.
+  run env PATH="$bindir:$PATH" bash -c "source '$BACKEND'; _sonar_admin_password"
+  rm -rf "$bindir"
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "$want" ]
+}
+
+@test "_sonar_curl_basic: the password is fed via stdin, never via curl's argv" {
+  source "$BACKEND"
+  bindir="$(mktemp -d)"
+  argv_log="$bindir/argv.log"
+  stdin_log="$bindir/stdin.log"
+  cat > "$bindir/curl" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$argv_log"
+cat > "$stdin_log"
+EOF
+  chmod +x "$bindir/curl"
+
+  secret='super-secret-pw'
+  PATH="$bindir:$PATH" _sonar_curl_basic admin "$secret" -fsS -X POST "http://example/"
+
+  argv_content="$(cat "$argv_log")"
+  stdin_content="$(cat "$stdin_log")"
+  rm -rf "$bindir"
+
+  [[ "$argv_content" != *"$secret"* ]]                   # never on curl's command line
+  [[ "$argv_content" == *"-fsS"*"-X POST"* ]]             # real args still passed through
+  [[ "$stdin_content" == *"user = \"admin:$secret\""* ]]  # delivered via stdin config instead
+}

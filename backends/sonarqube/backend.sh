@@ -22,7 +22,13 @@ SONAR_CONTAINER="${SONAR_CONTAINER:-ci-local-sonarqube}"
 SONAR_PORT="${SONAR_PORT:-9000}"
 SONAR_URL="http://localhost:${SONAR_PORT}"
 SONAR_ADMIN_USER="admin"
-SONAR_ADMIN_PASS="${SONARQUBE_LOCAL_PASSWORD:-admin}"
+# Where the admin credential lives by default — the fleet's own k3s cluster,
+# namespace "ci", Secret "sonarqube-admin-credentials" (key "password"). See
+# _sonar_admin_password below for the read + the explicit-override escape
+# hatch (SONARQUBE_LOCAL_PASSWORD).
+SONAR_K8S_NAMESPACE="${SONAR_K8S_NAMESPACE:-ci}"
+SONAR_K8S_SECRET_NAME="${SONAR_K8S_SECRET_NAME:-sonarqube-admin-credentials}"
+SONAR_K8S_SECRET_KEY="${SONAR_K8S_SECRET_KEY:-password}"
 SONAR_MIN_MEM_GB="${SONAR_MIN_MEM_GB:-4}"
 SONAR_MIN_DISK_GB="${SONAR_MIN_DISK_GB:-10}"   # match the workspace check-disk guard
 SONAR_BOOT_TRIES="${SONAR_BOOT_TRIES:-90}"     # × 3s ≈ 4.5 min (SonarQube first-boot is slow)
@@ -31,6 +37,70 @@ SONAR_BOOT_TRIES="${SONAR_BOOT_TRIES:-90}"     # × 3s ≈ 4.5 min (SonarQube fi
 _sonar_emit() { printf '%s' "$1"; }
 
 _sonar_status() { curl -fsS "${SONAR_URL}/api/system/status" 2>/dev/null; }
+
+# _sonar_admin_password — resolve the local SonarQube admin credential.
+#
+# Default source: the fleet's own cluster (namespace "ci", Secret
+# "sonarqube-admin-credentials", key "password") — the same credential every
+# other fleet SonarQube tool treats as canonical (see
+# ffreis-home-infra/scripts/sonarqube-mint-analysis-token.sh, which prompts
+# for the identical value when run by hand). Explicit override for a machine
+# with no cluster access: SONARQUBE_LOCAL_PASSWORD.
+#
+# Same stdout contract as the rest of this backend: echoes the password (rc
+# 0) or a reason (rc 1) — NEVER anything else, and NEVER logs/echoes the
+# value anywhere besides this one success path. The value also never touches
+# a command line: kubectl's argv here names the secret, not its contents,
+# and the caller (_sonar_token) must feed it to curl via stdin
+# (_sonar_curl_basic), never via a literal -u/--user argument, so it can
+# never show up in `ps`/`/proc/<pid>/cmdline`.
+_sonar_admin_password() {
+  if [[ -n "${SONARQUBE_LOCAL_PASSWORD:-}" ]]; then
+    _sonar_emit "$SONARQUBE_LOCAL_PASSWORD"
+    return 0
+  fi
+
+  if ! command -v kubectl >/dev/null 2>&1; then
+    _sonar_emit "kubectl not installed — cannot read ${SONAR_K8S_NAMESPACE}/${SONAR_K8S_SECRET_NAME} off the cluster; install kubectl with access to that namespace, or set SONARQUBE_LOCAL_PASSWORD to run without it"
+    return 1
+  fi
+
+  local b64 rc=0
+  b64="$(kubectl -n "$SONAR_K8S_NAMESPACE" get secret "$SONAR_K8S_SECRET_NAME" \
+        -o "jsonpath={.data.${SONAR_K8S_SECRET_KEY}}" 2>/dev/null)" || rc=$?
+  if [[ "$rc" -ne 0 || -z "$b64" ]]; then
+    # Re-run ONLY to capture the diagnostic (stderr), discarding stdout —
+    # on this failure path there is no secret value to leak either way, so
+    # a second kubectl call is the simplest way to keep the success path
+    # above free of any stdout/stderr interleaving risk.
+    local detail
+    detail="$(kubectl -n "$SONAR_K8S_NAMESPACE" get secret "$SONAR_K8S_SECRET_NAME" \
+          -o "jsonpath={.data.${SONAR_K8S_SECRET_KEY}}" 2>&1 >/dev/null | tr '\n' ' ')"
+    _sonar_emit "could not read secret '${SONAR_K8S_SECRET_NAME}' (key '${SONAR_K8S_SECRET_KEY}') in namespace '${SONAR_K8S_NAMESPACE}' — cluster unreachable, or the secret/key does not exist${detail:+ (kubectl said: ${detail})}. Set SONARQUBE_LOCAL_PASSWORD to run without the cluster."
+    return 1
+  fi
+
+  local pass
+  pass="$(printf '%s' "$b64" | base64 -d 2>/dev/null)"
+  if [[ -z "$pass" ]]; then
+    _sonar_emit "secret '${SONAR_K8S_SECRET_NAME}' key '${SONAR_K8S_SECRET_KEY}' in namespace '${SONAR_K8S_NAMESPACE}' decoded to an empty value — refusing to use an empty credential. Set SONARQUBE_LOCAL_PASSWORD to run without the cluster."
+    return 1
+  fi
+  _sonar_emit "$pass"
+}
+
+# _sonar_curl_basic <user> <pass> <curl-args...> — HTTP Basic auth without
+# ever putting <pass> on curl's argv. `-u user:pass` would land the
+# credential in `ps`/`/proc/<pid>/cmdline` for the life of the process; this
+# instead feeds it to curl's own -K/--config reader on stdin, which curl
+# never exposes via argv. Minimal config-file escaping (backslash, then
+# double-quote) covers curl's own quoting rules for the `user = "..."`
+# directive.
+_sonar_curl_basic() {
+  local user="$1" pass="$2"; shift 2
+  local esc="${pass//\\/\\\\}"; esc="${esc//\"/\\\"}"
+  printf 'user = "%s:%s"\n' "$user" "$esc" | curl -K - "$@"
+}
 
 _sonar_enough_resources() {
   local mem_gb disk_gb
@@ -51,12 +121,16 @@ _sonar_enough_resources() {
 
 # generate an analysis token via the admin account (echoes token, or reason+rc1)
 _sonar_token() {
+  local pass
+  pass="$(_sonar_admin_password)" || { _sonar_emit "$pass"; return 1; }
+
   local tok
-  tok=$(curl -fsS -u "${SONAR_ADMIN_USER}:${SONAR_ADMIN_PASS}" \
+  tok=$(_sonar_curl_basic "$SONAR_ADMIN_USER" "$pass" -fsS \
         -X POST "${SONAR_URL}/api/user_tokens/generate?name=ci-local-$$" 2>/dev/null \
         | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+  unset pass
   if [[ -z "$tok" ]]; then
-    _sonar_emit "could not mint a token (admin password may have changed — set SONARQUBE_LOCAL_PASSWORD)"
+    _sonar_emit "could not mint a token (wrong admin password — check the ${SONAR_K8S_NAMESPACE}/${SONAR_K8S_SECRET_NAME} secret, or set SONARQUBE_LOCAL_PASSWORD)"
     return 1
   fi
   _sonar_emit "$tok"
@@ -89,6 +163,34 @@ sonar_local_up() {
   return 1
 }
 
+# _sonar_is_worktree <repo_root> — true if $repo is a git WORKTREE checkout
+# (as opposed to a normal clone or the repo's main working tree).
+#
+# Two independent signals, either one sufficient — never a path pattern like
+# ".worktrees/", because worktrees in this fleet also live under
+# ".claude/worktrees/" and under "/media/ffreis/second/wt-*":
+#   1. `.git` is a FILE (holding a `gitdir:` pointer) rather than a
+#      directory — the common, reliable case for every worktree git creates.
+#   2. `git rev-parse --git-common-dir` differs from `--git-dir` — covers
+#      any layout where (1) doesn't hold but the checkout still shares its
+#      object store with another working tree.
+# Returns 1 (not a worktree) on anything that isn't a git repo at all, so a
+# detection failure defaults to leaving SCM enabled rather than disabling it.
+_sonar_is_worktree() {
+  local repo="$1"
+  [[ -f "$repo/.git" ]] && return 0
+
+  local common_dir git_dir
+  common_dir="$(git -C "$repo" rev-parse --git-common-dir 2>/dev/null)" || return 1
+  git_dir="$(git -C "$repo" rev-parse --git-dir 2>/dev/null)" || return 1
+  [[ -n "$common_dir" && -n "$git_dir" ]] || return 1
+  # rev-parse may answer relative (the common case) or absolute depending on
+  # git version/cwd — resolve both against $repo before comparing.
+  common_dir="$(cd "$repo" && cd "$common_dir" 2>/dev/null && pwd -P)" || return 1
+  git_dir="$(cd "$repo" && cd "$git_dir" 2>/dev/null && pwd -P)" || return 1
+  [[ "$common_dir" != "$git_dir" ]]
+}
+
 # sonar_local_run <repo_root> <token> — scan via the scanner container.
 # --network=host so the scanner reaches the host-published server on :9000.
 # Rootless podman UID-remapping means the scanner's /tmp/.scannerwork is
@@ -98,13 +200,23 @@ sonar_local_up() {
 sonar_local_run() {
   local repo="$1" token="$2"
   local work; work=$(mktemp -d); chmod 777 "$work"
+
+  # The scanner's SCM provider does not follow a worktree's `.git` FILE (a
+  # `gitdir:` pointer to the real .git elsewhere) — it either errors out or
+  # silently attributes blame against the wrong history. Most checkouts in
+  # this fleet ARE worktrees (one repo has 100+), so this is the common
+  # case, not the edge case: disable SCM only when it's actually needed, so
+  # a normal (non-worktree) checkout keeps its blame data.
+  local scanner_args=()
+  _sonar_is_worktree "$repo" && scanner_args+=(-Dsonar.scm.disabled=true)
+
   local rc=0
   "$CONTAINER_CMD" run --rm --network=host \
     -e SONAR_HOST_URL="$SONAR_URL" \
     -e SONAR_TOKEN="$token" \
     -v "${repo}:/usr/src:rw,z" \
     -v "${work}:/tmp/.scannerwork:rw,z" \
-    "$SCANNER_IMAGE" >/dev/null 2>&1 || rc=$?
+    "$SCANNER_IMAGE" "${scanner_args[@]}" >/dev/null 2>&1 || rc=$?
   if [[ -f "$work/report-task.txt" ]]; then
     mkdir -p "$repo/.scannerwork"
     cp "$work/report-task.txt" "$repo/.scannerwork/report-task.txt"
