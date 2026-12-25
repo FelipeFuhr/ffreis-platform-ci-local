@@ -14,6 +14,17 @@
 # boot below safe thresholds (respecting the workspace's 10 GB disk guard) and
 # emits a reason pointing at --sonar-cloud. Off-the-shelf image; no custom
 # Dockerfile (containers/ is reserved for future custom backends).
+#
+# EVERY `rm` OF THE SERVER PASSES -v, AND MUST KEEP DOING SO. The sonarqube image
+# declares anonymous VOLUMEs for /opt/sonarqube/{data,logs,extensions}, so each
+# `run` below mints three fresh ones. `podman rm` without -v removes the container
+# and ORPHANS those volumes: measured 2026-12-24, 63 unused volumes holding 3.6 GB
+# on the cache tier, the largest ~430 MB each (sonar.mv.db + es8 + web). Nothing
+# collected them — `podman image prune` only touches images, and the reaper's
+# podman tier prunes dangling IMAGES, not volumes. This is not a behaviour change:
+# sonar_local_up already `rm -f`s and boots a fresh server, so that data was never
+# meant to persist across a recreation; -v just finishes the cleanup that the
+# existing `rm` always intended.
 
 CONTAINER_CMD="${CONTAINER_CMD:-podman}"
 SONAR_IMAGE="${SONAR_IMAGE:-docker.io/library/sonarqube:community}"
@@ -70,7 +81,7 @@ sonar_local_up() {
     _sonar_token; return $?
   fi
   _sonar_enough_resources || return 1
-  "$CONTAINER_CMD" rm -f "$SONAR_CONTAINER" >/dev/null 2>&1 || true
+  "$CONTAINER_CMD" rm -f -v "$SONAR_CONTAINER" >/dev/null 2>&1 || true
   if ! "$CONTAINER_CMD" run -d --name "$SONAR_CONTAINER" \
         -p "${SONAR_PORT}:9000" \
         -e SONAR_ES_BOOTSTRAP_CHECKS_DISABLE=true \
@@ -142,5 +153,5 @@ sonar_local_collect() {
 }
 
 sonar_local_down() {
-  "$CONTAINER_CMD" rm -f "$SONAR_CONTAINER" >/dev/null 2>&1 || true
+  "$CONTAINER_CMD" rm -f -v "$SONAR_CONTAINER" >/dev/null 2>&1 || true
 }
