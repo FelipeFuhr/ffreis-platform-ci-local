@@ -54,10 +54,20 @@ shfmt-check:
 	  echo "shfmt not installed — skip"; \
 	fi
 
+# TERM MUST BE SET FOR bats, AND MUST KEEP A FALLBACK. bats picks its `pretty`
+# formatter whenever stdout is a tty, and that formatter shells out to `tput`,
+# which hard-fails with "No value for $$TERM and no -T specified" when TERM is
+# unset — taking the whole target down with Error 2 and printing not one test
+# result. lefthook runs pre-push commands on a PTY but does NOT pass TERM
+# through, which is exactly that combination: `make test` passed standalone yet
+# `git push` was blocked repo-wide (diagnosed 2026-12-25). CI never saw it —
+# there stdout is a pipe, so bats picks TAP and never calls tput. Any value
+# tput accepts is enough (`dumb` verified), and `$${TERM:-...}` keeps the real
+# terminal's pretty output for a human.
 test: self-test
 	@if command -v bats >/dev/null 2>&1; then \
 	  echo "bats: running $(words $(BATS_FILES)) test file(s)"; \
-	  bats $(BATS_FILES); \
+	  TERM="$${TERM:-dumb}" bats $(BATS_FILES); \
 	else \
 	  echo "bats not installed — skip (apt-get install bats)"; \
 	fi
